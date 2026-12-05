@@ -26,6 +26,7 @@ def run_mode(mode, root, crashes=CRASHES):
         assert r.returncode == -9, f"unexpected exit {r.returncode}"
         day = int(Path(state, "day.txt").read_text())
         kills.append((queue.pop(0), day))
+        print(f"[{mode}] SIGKILL at {kills[-1][0]} on day {day}, restarting", flush=True)
     eng = open_engine(state, mode, auto_approve=True)
     out = eng.world.report()
     out.update(mode=mode, kills=len(kills), kill_log=kills)
