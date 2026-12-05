@@ -30,6 +30,8 @@ TOOLS = {
     "record_human_decision": ("Record the human approval answer for a job waiting on approval.",
                               {"type": "object", "required": ["job_id", "decision"],
                                "properties": {"job_id": {"type": "string"}, "decision": {"enum": ["approve", "reject"]}}}),
+    "get_board": ("Every job in a project manager's words: needs action, at risk (with days late), unconfirmed (with days left), confirmed.", OBJ),
+    "audit": ("Compare the engine's ledger with the target system's own records: orphaned effects, unconfirmed actions, duplicates.", OBJ),
     "get_report": ("Plain-text trail for a project manager: plan, every reply and every action in order.",
                    {"type": "object", "required": ["job_id"], "properties": {"job_id": {"type": "string"}}}),
     "get_event_log": ("Full ordered event log for a job, the source of every answer.",
@@ -123,6 +125,10 @@ class App:
             self.eng.world.inject("decision", j["id"], self.day, "human", body)
             self.eng.tick(self.day)
             return self.eng.status(j, self.day)
+        if name == "get_board":
+            return {"day": self.day, "board": self.eng.board(self.day)}
+        if name == "audit":
+            return self.eng.audit()
         if name == "get_report":
             return {"report": self.eng.report(self.job(a["job_id"]), self.day)}
         if name == "get_event_log":

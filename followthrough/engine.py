@@ -85,3 +85,51 @@ class Engine:
                 a = e["data"]["action"]
                 lines.append(f"  day {e['day']:>2}  {a['kind']} to {a['payload']['to']} ({a['key']})")
         return "\n".join(lines)
+
+    def audit(self):
+        """Compare the engine's ledger with what the target system holds. The target is the oracle:
+        a ledger that says done is not proof that the effect exists, and an effect with no ledger row is an orphan."""
+        ledger = [e["data"]["action"]["key"] for j in self.store.jobs()
+                  for e in self.store.events(j["id"]) if e["kind"] == "action_done"]
+        w = self.world.db
+        target = [r[0] for r in w.execute("SELECT key FROM sent UNION ALL SELECT key FROM orders")]
+        ledger_set, target_set = set(ledger), set(target)
+        dups = sorted({k for k in target if target.count(k) > 1})
+        orphaned, unconfirmed = sorted(target_set - ledger_set), sorted(ledger_set - target_set)
+        in_flight = sorted(k for (k,) in self.store.db.execute("SELECT key FROM outbox WHERE status != 'done'")) \
+            if self.mode == "full" else []
+        return dict(clean=not (orphaned or unconfirmed or dups), ledger_actions=len(ledger_set),
+                    target_effects=len(target_set), orphaned=orphaned, unconfirmed=unconfirmed,
+                    duplicated=dups, in_flight=in_flight)
+
+    def board(self, day):
+        """One line per job in a project manager's words: what is confirmed, at risk, or needs a person."""
+        rows = []
+        for job in self.store.jobs():
+            s, p = self.status(job, day), job["params"]
+            row = dict(job_id=job["id"], type=job["type"], state=s["state"], confidence=s["confidence"],
+                       sources=[x["event_id"] for x in s["sources"]])
+            if job["type"] == "delivery_followthrough":
+                st = fold(self.store.events(job["id"]), job)
+                got = REGISTRY[job["type"]].eta(st)
+                left = p["needed_by_day"] - day
+                if got and got[0] > p["needed_by_day"]:
+                    late = got[0] - p["needed_by_day"]
+                    row.update(bucket="at_risk", days_late=late, headline=
+                               f"{p['po_ref']} dispatches day {got[0]}, {late} days after the site needs it (day {p['needed_by_day']})")
+                elif got:
+                    row.update(bucket="confirmed", headline=f"{p['po_ref']} dispatches day {got[0]}, in time")
+                elif s["state"] == "handed_off":
+                    row.update(bucket="needs_action", days_left=left, headline=
+                               f"{p['po_ref']}: vendor silent after two chases, {left} days left to the need date")
+                else:
+                    row.update(bucket="unconfirmed", days_left=left, headline=
+                               f"{p['po_ref']}: no dispatch date yet, {left} days left to the need date")
+            else:
+                bucket = {"awaiting_approval": "needs_action", "handed_off": "needs_action",
+                          "ordered": "confirmed"}.get(s["state"], "unconfirmed")
+                row.update(bucket=bucket, headline=s["answer"])
+            rows.append(row)
+        order = {"needs_action": 0, "at_risk": 1, "unconfirmed": 2, "confirmed": 3}
+        rows.sort(key=lambda r: order[r["bucket"]])
+        return rows

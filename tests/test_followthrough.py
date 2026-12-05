@@ -59,7 +59,9 @@ class Durability(unittest.TestCase):
             for point in ("after_intent", "after_send"):
                 with tempfile.TemporaryDirectory() as d:
                     r = run_mode("full", d, crashes=[f"{point}:={key}"], quiet=True)
+                    a = open_engine(os.path.join(d, "full"), "full", auto_approve=True).audit()
                 self.assertEqual((r["kills"], r["duplicate_emails"], r["duplicate_pos"]), (1, 0, 0), (point, key))
+                self.assertTrue(a["clean"] and not a["in_flight"], (point, key, a))
 
     def test_unsafe_modes_do_duplicate(self):
         with tempfile.TemporaryDirectory() as d:
@@ -267,7 +269,7 @@ class Mcp(unittest.TestCase):
     def test_flow_with_manual_approval(self):
         with tempfile.TemporaryDirectory() as d:
             app = App(d)
-            self.assertEqual(len(self.rpc(app, "tools/list")["result"]["tools"]), 7)
+            self.assertEqual(len(self.rpc(app, "tools/list")["result"]["tools"]), 9)
             params = SCENARIO[0][3]
             r = self.rpc(app, "tools/call", {"name": "submit_job", "arguments": {"job_id": "j1", "type": "rfq_followthrough", "params": params}})
             self.assertEqual(r["result"]["structuredContent"]["state"], "awaiting_quotes")
@@ -306,3 +308,53 @@ class Mcp(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AuditAndBoard(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.app = App(self.tmp.name)
+        self.app.call("submit_job", {"job_id": "j1", "type": "rfq_followthrough", "params": SCENARIO[0][3]})
+        self.app.call("submit_job", {"job_id": "d1", "type": "delivery_followthrough", "params": SCENARIO[1][3]})
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_audit_is_clean_after_a_normal_run(self):
+        self.app.call("advance_days", {"days": 8})
+        a = self.app.call("audit", {})
+        self.assertTrue(a["clean"], a)
+        self.assertGreater(a["ledger_actions"], 0)
+        self.assertEqual(a["ledger_actions"], a["target_effects"])
+
+    def test_audit_finds_an_effect_the_ledger_never_saw(self):
+        self.app.call("advance_days", {"days": 2})
+        self.app.eng.world.perform("rogue:po:X", "place_po", {"to": "X", "amount": 1.0}, 2)
+        a = self.app.call("audit", {})
+        self.assertFalse(a["clean"])
+        self.assertEqual(a["orphaned"], ["rogue:po:X"])
+
+    def test_audit_finds_an_action_the_target_does_not_have(self):
+        self.app.call("advance_days", {"days": 2})
+        self.app.eng.world.db.execute("DELETE FROM sent WHERE key LIKE 'j1:rfq:%'")
+        a = self.app.call("audit", {})
+        self.assertFalse(a["clean"])
+        self.assertTrue(a["unconfirmed"])
+
+    def test_board_flags_a_late_dispatch_with_days_late(self):
+        self.app.call("advance_days", {"days": 3})
+        row = [r for r in self.app.call("get_board", {})["board"] if r["job_id"] == "d1"][0]
+        self.assertEqual((row["bucket"], row["days_late"]), ("at_risk", 3))
+        self.assertTrue(row["sources"])
+
+    def test_board_warns_early_about_a_silent_vendor(self):
+        self.app.call("advance_days", {"days": 1})
+        row = [r for r in self.app.call("get_board", {})["board"] if r["job_id"] == "d1"][0]
+        self.assertEqual(row["bucket"], "unconfirmed")
+        self.assertIn("days_left", row)
+        self.assertIn("no dispatch date", row["headline"])
+
+    def test_board_puts_a_waiting_approval_under_needs_action(self):
+        self.app.call("advance_days", {"days": 7})
+        row = [r for r in self.app.call("get_board", {})["board"] if r["job_id"] == "j1"][0]
+        self.assertEqual(row["bucket"], "needs_action")
