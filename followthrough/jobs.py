@@ -1,0 +1,201 @@
+"""Job types. Each is a pure pair: fold(events) -> state, decide(state, day) -> actions.
+Nothing here touches the outside world, so a restart can always rebuild state from the log."""
+import re
+
+NUM = r"([\d,]+(?:\.\d+)?)"
+
+
+def parse_quote(body):
+    """Return (quote, partial). Never guesses a missing field."""
+    rate = re.search(r"rate\D{0,12}" + NUM, body, re.I)
+    freight = re.search(r"freight\D{0,12}" + NUM, body, re.I)
+    lead = re.search(r"delivery in (\d+) days?", body, re.I)
+    found = [rate, freight, lead]
+    if all(found):
+        return {"rate": float(rate[1].replace(",", "")), "freight": float(freight[1].replace(",", "")),
+                "lead_days": int(lead[1])}, False
+    return None, any(found)
+
+
+def fold(events, job):
+    done, inbound = {}, []
+    for e in events:
+        if e["kind"] == "action_done":
+            a = e["data"]["action"]
+            done[a["key"]] = {"day": e["day"], "event": e["id"], "action": a}
+        elif e["kind"] == "inbound":
+            inbound.append(e)
+    return {"job": job, "done": done, "inbound": inbound}
+
+
+def act(key, kind, to, purpose, body, sources=(), **extra):
+    return {"key": key, "kind": kind, "sources": list(sources),
+            "payload": {"to": to, "purpose": purpose, "body": body, **extra}}
+
+
+def confidence(compliant, partial_vendors, margin_days, price_gap):
+    """Documented in the README. Cap at 0.6 when only one quote backs the choice."""
+    c = 0.4 + (0.2 if len(compliant) >= 2 else 0) + (0.15 if not partial_vendors else 0)
+    c += (0.15 if margin_days >= 2 else 0) + (0.1 if price_gap >= 0.03 else 0)
+    return round(min(c, 0.6 if len(compliant) < 2 else 0.95), 2)
+
+
+class RfqFollowthrough:
+    """Ask vendors for quotes, chase the quiet ones, compare, get approval, order once, close the loop."""
+
+    @staticmethod
+    def quotes(st):
+        quotes, partial = {}, {}
+        for e in st["inbound"]:
+            q, part = parse_quote(e["data"]["body"])
+            v = e["data"]["sender"]
+            if q:
+                quotes[v] = {**q, "event": e["id"], "day": e["day"]}
+                partial.pop(v, None)
+            elif part:
+                partial[v] = e["id"]
+        return quotes, partial
+
+    @classmethod
+    def decide(cls, st, day):
+        j, done = st["job"], st["done"]
+        p, jid = j["params"], j["id"]
+        k = lambda *parts: ":".join((jid,) + parts)
+        out = [act(k("rfq", v), "send_email", v, "rfq",
+                   f"RFQ {p['material']}, {p['qty_tonnes']} t, needed within {p['needed_in_days']} days. "
+                   "Please quote rate, freight and delivery days.")
+               for v in p["vendors"] if k("rfq", v) not in done]
+        if out:
+            return out
+        quotes, partial = cls.quotes(st)
+        decided = any(x.startswith(k("po")) or x in (k("approval"), k("handoff")) for x in done)
+        if not decided:
+            for v in p["vendors"]:
+                if v in quotes or v in partial:
+                    continue
+                n = sum(k("chase", v, str(i)) in done for i in (1, 2))
+                last = done[k("chase", v, str(n))]["day"] if n else done[k("rfq", v)]["day"]
+                if n < 2 and day >= last + 2:
+                    out.append(act(k("chase", v, str(n + 1)), "send_email", v, f"chase{n + 1}",
+                                   f"Following up on our RFQ for {p['material']}. Please send your quote."))
+            if len(quotes) + len(partial) == len(p["vendors"]) or day >= j["created_day"] + p["quote_deadline_days"]:
+                out += cls.evaluate(st, quotes, partial, k)
+            return out
+        if k("approval") in done and k("handoff") not in done and not any(x.startswith(k("po")) for x in done):
+            reply = [e for e in st["inbound"] if e["data"]["sender"] == "human"]
+            if reply:
+                rec = done[k("approval")]["action"]["payload"]
+                if "APPROVED" in reply[-1]["data"]["body"].upper():
+                    return [act(k("po", rec["recommend"]), "place_po", rec["recommend"], "po", "",
+                                [reply[-1]["id"], *done[k("approval")]["action"]["sources"]], amount=rec["amount"])]
+                return [act(k("handoff"), "notify_human", "human", "handoff", "Approval was declined, nothing ordered.",
+                            [reply[-1]["id"]], reason="approval declined")]
+        po = [x for x in done if x.startswith(k("po"))]
+        if po:
+            winner = po[0].split(":")[-1]
+            for v in p["vendors"]:
+                if v == winner and k("award", v) not in done:
+                    out.append(act(k("award", v), "send_email", v, "award", "We are awarding the order to you. PO follows."))
+                elif v != winner and k("regret", v) not in done:
+                    out.append(act(k("regret", v), "send_email", v, "regret", "Thanks for quoting. We went with another vendor."))
+        return out
+
+    @staticmethod
+    def evaluate(st, quotes, partial, k):
+        p = st["job"]["params"]
+        ok = {v: q for v, q in quotes.items() if q["lead_days"] <= p["needed_in_days"] - 1}
+        src = [q["event"] for q in quotes.values()] + list(partial.values())
+        if not ok:
+            reason = "no quote meets the lead-time need" if quotes else "no vendor sent a usable quote"
+            return [act(k("handoff"), "notify_human", "human", "handoff", f"Needs a person: {reason}.", src, reason=reason)]
+        landed = {v: q["rate"] * p["qty_tonnes"] + q["freight"] for v, q in ok.items()}
+        ranked = sorted(landed, key=landed.get)
+        best = ranked[0]
+        gap = (landed[ranked[1]] - landed[best]) / landed[ranked[1]] if len(ranked) > 1 else 0
+        conf = confidence(list(ok), list(partial), p["needed_in_days"] - ok[best]["lead_days"], gap)
+        why = f"{best} lowest landed cost Rs {landed[best]:,.0f} among {len(ok)} compliant of {len(quotes)} quotes"
+        if conf < 0.5:
+            return [act(k("handoff"), "notify_human", "human", "handoff", f"Low confidence ({conf}): {why}.", src,
+                        reason="low confidence", confidence=conf)]
+        if landed[best] > p["approval_limit"]:
+            return [act(k("approval"), "request_approval", "human", "approval", f"Approve order to {best}? {why}.",
+                        src, recommend=best, amount=landed[best], confidence=conf, why=why)]
+        return [act(k("po", best), "place_po", best, "po", "", src, amount=landed[best], confidence=conf, why=why)]
+
+    @classmethod
+    def summary(cls, st, day):
+        done, jid = st["done"], st["job"]["id"]
+        keyed = lambda pre: [d for x, d in done.items() if x.startswith(jid + ":" + pre)]
+        po, appr, hand = keyed("po"), keyed("approval"), keyed("handoff")
+        if hand:
+            pl = hand[0]["action"]["payload"]
+            return dict(state="handed_off", answer=pl["body"], confidence=pl.get("confidence"),
+                        handoff=dict(needed=True, reason=pl.get("reason")), sources=hand[0]["action"]["sources"])
+        if po:
+            pl = po[0]["action"]["payload"]
+            rec = appr[0]["action"]["payload"] if appr else pl
+            return dict(state="ordered", answer=f"PO placed with {pl['to']} for Rs {pl['amount']:,.0f}. {rec.get('why', '')}",
+                        confidence=rec.get("confidence"), handoff=dict(needed=False), sources=po[0]["action"]["sources"])
+        if appr:
+            pl = appr[0]["action"]["payload"]
+            return dict(state="awaiting_approval", answer=pl["body"], confidence=pl["confidence"],
+                        handoff=dict(needed=True, reason="order needs human approval"), sources=appr[0]["action"]["sources"])
+        quotes, partial = cls.quotes(st)
+        return dict(state="awaiting_quotes", answer=f"{len(quotes)} of {len(st['job']['params']['vendors'])} quotes in.",
+                    confidence=None, handoff=dict(needed=False), sources=[q["event"] for q in quotes.values()])
+
+
+class DeliveryFollowthrough:
+    """Get a dispatch date from a vendor after a PO; escalate if it lands after the date the site needs it."""
+
+    @staticmethod
+    def eta(st):
+        for e in reversed(st["inbound"]):
+            m = re.search(r"dispatch\D{0,40}day (\d+)", e["data"]["body"], re.I)
+            if m:
+                return int(m[1]), e["id"]
+
+    @classmethod
+    def decide(cls, st, day):
+        j, done = st["job"], st["done"]
+        p, jid = j["params"], j["id"]
+        k = lambda *parts: ":".join((jid,) + parts)
+        if k("confirm") not in done:
+            return [act(k("confirm"), "send_email", p["vendor"], "confirm_request",
+                        f"Please confirm the dispatch date for {p['po_ref']}.")]
+        if k("handoff") in done:
+            return []
+        got = cls.eta(st)
+        if got:
+            eta, ev = got
+            if eta > p["needed_by_day"]:
+                reason = f"vendor dispatch day {eta} is after the day {p['needed_by_day']} the site needs it"
+                return [act(k("handoff"), "notify_human", "human", "handoff", f"Schedule risk: {reason}.", [ev],
+                            reason=reason, confidence=0.9)]
+            return []
+        n = sum(k("chase", str(i)) in done for i in (1, 2))
+        last = done[k("chase", str(n))]["day"] if n else done[k("confirm")]["day"]
+        if n < 2 and day >= last + 2:
+            return [act(k("chase", str(n + 1)), "send_email", p["vendor"], f"chase{n + 1}", "Still need the dispatch date.")]
+        if n == 2 and day >= last + 2:
+            return [act(k("handoff"), "notify_human", "human", "handoff", "Vendor silent after two chases.",
+                        reason="vendor silent after two chases", confidence=0.9)]
+        return []
+
+    @classmethod
+    def summary(cls, st, day):
+        done, jid = st["done"], st["job"]["id"]
+        hand = done.get(jid + ":handoff")
+        if hand:
+            pl = hand["action"]["payload"]
+            return dict(state="handed_off", answer=pl["body"], confidence=pl["confidence"],
+                        handoff=dict(needed=True, reason=pl["reason"]), sources=hand["action"]["sources"])
+        got = cls.eta(st)
+        if got:
+            return dict(state="confirmed", answer=f"Vendor dispatches on day {got[0]}, in time.", confidence=0.9,
+                        handoff=dict(needed=False), sources=[got[1]])
+        return dict(state="awaiting_vendor", answer="Waiting for a dispatch date.", confidence=None,
+                    handoff=dict(needed=False), sources=[])
+
+
+REGISTRY = {"rfq_followthrough": RfqFollowthrough, "delivery_followthrough": DeliveryFollowthrough}
