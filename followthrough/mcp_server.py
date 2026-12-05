@@ -2,6 +2,7 @@
 State lives in FT_STATE (default ./state). The world behind it is the synthetic simulator."""
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -57,6 +58,8 @@ class App:
     def call(self, name, a):
         if name == "submit_job":
             typ, params = a["type"], {**DEFAULTS, **a["params"]}
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", a["job_id"]):
+                raise ValueError("job_id may only use letters, digits, - and _")
             if typ not in REQUIRED:
                 raise ValueError(f"unknown job type {typ!r}")
             missing = [k for k in REQUIRED[typ] if k not in params]

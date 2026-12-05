@@ -76,6 +76,11 @@ class Mcp(unittest.TestCase):
             r = self.rpc(app, "tools/call", {"name": "submit_job", "arguments": {"job_id": "x", "type": "rfq_followthrough", "params": {"vendors": ["ZZ"]}}})
             self.assertTrue(r["result"]["isError"])
 
+    def test_job_id_with_colon_is_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = self.rpc(App(d), "tools/call", {"name": "submit_job", "arguments": {"job_id": "a:b", "type": "delivery_followthrough", "params": {}}})
+            self.assertTrue(r["result"]["isError"])
+
     def test_stdio_roundtrip(self):
         with tempfile.TemporaryDirectory() as d:
             msgs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
