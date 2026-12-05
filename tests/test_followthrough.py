@@ -107,6 +107,23 @@ class Safety(unittest.TestCase):
         self.assertEqual((st["state"], st["handoff"]["needed"]), ("handed_off", True))
         self.assertFalse([k for k in self.keys() if ":po:" in k])
 
+    def test_expired_quote_goes_to_a_person_not_to_a_po(self):
+        self.app.call("advance_days", {"days": 13})
+        st = self.app.call("record_human_decision", {"job_id": "j1", "decision": "approve"})
+        self.assertEqual((st["state"], st["handoff"]["needed"]), ("handed_off", True))
+        self.assertIn("expired", st["handoff"]["reason"])
+        self.assertFalse([k for k in self.keys() if ":po:" in k])
+
+    def test_partial_reply_gets_a_follow_up_naming_what_is_missing(self):
+        self.app.eng.world.inject("partial", "j1", 0, "A", "Rate Rs 58,000 per tonne.")
+        self.app.call("advance_days", {"days": 1})
+        acts = {a["key"]: a for a in self.app.call("get_status", {"job_id": "j1"})["actions"]}
+        self.assertIn("j1:clarify:A", acts)
+        body = self.app.eng.world.db.execute("SELECT body FROM sent WHERE key='j1:clarify:A'").fetchone()[0]
+        self.assertIn("freight", body)
+        self.assertIn("delivery days", body)
+        self.assertNotIn("rate", body.split("missing:")[1])
+
     def test_report_is_readable_text(self):
         self.app.call("advance_days", {"days": 7})
         r = self.app.call("get_report", {"job_id": "j1"})["report"]

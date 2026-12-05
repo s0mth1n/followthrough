@@ -12,11 +12,18 @@ def parse_quote(body):
     rate = re.search(r"rate\D{0,12}" + NUM, body, re.I)
     freight = re.search(r"freight\D{0,12}" + NUM, body, re.I)
     lead = re.search(r"delivery in (\d+) days?", body, re.I)
+    valid = re.search(r"valid (?:for )?(\d+) days?", body, re.I)
     found = [rate, freight, lead]
     if all(found):
         return {"rate": float(rate[1].replace(",", "")), "freight": float(freight[1].replace(",", "")),
-                "lead_days": int(lead[1])}, False
+                "lead_days": int(lead[1]), "valid_days": int(valid[1]) if valid else None}, False
     return None, any(found)
+
+
+def missing_fields(body):
+    """Names of the quote fields a reply left out, for a follow-up that asks for exactly those."""
+    checks = {"rate": r"rate\D{0,12}[\d,]", "freight": r"freight\D{0,12}[\d,]", "delivery days": r"delivery in \d+ days?"}
+    return [n for n, rx in checks.items() if not re.search(rx, body, re.I)]
 
 
 def nm(v):
@@ -51,7 +58,7 @@ class RfqFollowthrough:
 
     @staticmethod
     def quotes(st):
-        quotes, partial = {}, {}
+        quotes, partial, missing = {}, {}, {}
         for e in st["inbound"]:
             q, part = e["data"].get("parsed") or (None, False)
             if not q and not part:
@@ -60,8 +67,11 @@ class RfqFollowthrough:
             if q:
                 quotes[v] = {**q, "event": e["id"], "day": e["day"]}
                 partial.pop(v, None)
+                missing.pop(v, None)
             elif part:
                 partial[v] = e["id"]
+                missing[v] = missing_fields(e["data"]["body"])
+        st["missing"] = missing
         return quotes, partial
 
     @classmethod
@@ -78,6 +88,10 @@ class RfqFollowthrough:
         quotes, partial = cls.quotes(st)
         decided = any(x.startswith(k("po")) or x in (k("approval"), k("handoff")) for x in done)
         if not decided:
+            for v in partial:
+                if k("clarify", v) not in done:
+                    out.append(act(k("clarify", v), "send_email", v, "clarify",
+                                   f"Thanks for your reply. It is missing: {', '.join(st['missing'][v])}. Please send those."))
             for v in p["vendors"]:
                 if v in quotes or v in partial:
                     continue
@@ -127,6 +141,10 @@ class RfqFollowthrough:
             return [act(k("handoff"), "notify_human", "human", "handoff",
                         "The vendor changed its price after approval was requested. Nothing ordered, re-check needed.",
                         [last["id"], now["event"]] if now else [last["id"]], reason="price changed after approval request")]
+        if now.get("valid_days") is not None and day > now["day"] + now["valid_days"]:
+            return [act(k("handoff"), "notify_human", "human", "handoff",
+                        f"The approved quote expired on day {now['day'] + now['valid_days']}. Nothing ordered, ask the vendor to confirm.",
+                        [last["id"], now["event"]], reason="quote expired before approval")]
         return [act(k("po", rec["recommend"]), "place_po", rec["recommend"], "po", "",
                     [last["id"], *ask["action"]["sources"]], amount=rec["amount"], confidence=rec["confidence"], why=rec["why"])]
 

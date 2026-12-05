@@ -35,7 +35,7 @@ full            4      13           0    1        0
 - `checkpoint`: durable log, no outbox. A kill between send and save duplicates it, including a PO.
 - `full`: the outbox. Four kills, two gateway faults, zero duplicates, one PO.
 
-The scenario: three vendors quote steel. One answers late and only after a chase, one is too slow on delivery (lead 16 days against a need of 12) and is excluded, one wins on landed cost. A PO always needs a human yes. The approver is on leave: a reminder goes out at day 7, the request escalates to a backup approver at day 9, the backup approves on day 10, then the PO goes out. If the winning vendor's price changes after the request, the job hands off to a person instead of ordering. A second job, a delivery confirmation, ends with a schedule-risk handoff because the vendor dispatch day is after the site date.
+The scenario: three vendors quote steel. One answers late and only after a chase, one is too slow on delivery (lead 16 days against a need of 12) and is excluded, one wins on landed cost. A PO always needs a human yes. The approver is on leave: a reminder goes out at day 7, the request escalates to a backup approver at day 9, the backup approves on day 10, then the PO goes out. If the winning vendor's price changes after the request, or its quote has expired ("valid 7 days" from the reply day), the job hands off to a person instead of ordering. A second job, a delivery confirmation, ends with a schedule-risk handoff because the vendor dispatch day is after the site date.
 
 ### Chaos test
 
@@ -65,6 +65,8 @@ MCP tools: `submit_job`, `get_status`, `list_jobs`, `advance_days`, `record_huma
  "confidence": 0.9, "handoff": {"needed": true, "reason": "order needs human approval"},
  "sources": [{"event_id": 18, "day": 5, "kind": "inbound", "excerpt": "Rate Rs 57,200 per tonne, ..."}], ...}
 ```
+
+A partial reply (a rate but no freight, say) gets one follow-up that names exactly the missing fields, instead of a generic chase. Nothing missing is filled in.
 
 ## Confidence
 
