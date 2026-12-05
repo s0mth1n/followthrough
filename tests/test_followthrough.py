@@ -133,6 +133,106 @@ class Safety(unittest.TestCase):
         st = self.app.call("get_status", {"job_id": "j1"})
         self.assertEqual(st["state"], "awaiting_approval")
 
+    # --- review round: each of these failed before the fix ---
+    def approve_flow(self):
+        self.app.call("advance_days", {"days": 6})
+
+    def test_text_that_contains_approved_does_not_approve(self):
+        self.approve_flow()
+        for i, body in enumerate(["NOT APPROVED", "I have not approved this", "disapproved"]):
+            self.app.eng.world.inject(f"t{i}", "j1", self.app.day, "human", body)
+        self.app.call("advance_days", {"days": 1})
+        self.assertFalse([k for k in self.keys() if ":po:" in k])
+
+    def test_decision_before_a_request_is_refused(self):
+        with self.assertRaises(ValueError):
+            self.app.call("submit_job", {"job_id": "j9", "type": "rfq_followthrough", "params": SCENARIO[0][3]})
+            self.app.call("record_human_decision", {"job_id": "j9", "decision": "approve"})
+        self.app.call("advance_days", {"days": 30})
+        self.assertFalse([k for k in self.keys() if ":po:" in k])
+
+    def test_second_decision_is_an_error_not_silent(self):
+        self.approve_flow()
+        self.app.call("record_human_decision", {"job_id": "j1", "decision": "approve"})
+        with self.assertRaises(ValueError):
+            self.app.call("record_human_decision", {"job_id": "j1", "decision": "reject"})
+
+    def test_quote_from_a_stranger_cannot_win(self):
+        self.app.eng.world.inject("stranger", "j1", 0, "D", "Rate Rs 100 per tonne, freight Rs 1 total, delivery in 1 days.")
+        self.approve_flow()
+        st = self.app.call("get_status", {"job_id": "j1"})
+        self.assertNotIn("Vendor D", st["answer"])
+        self.assertEqual(st["state"], "awaiting_approval")
+
+    def test_dispatch_date_from_a_stranger_is_ignored(self):
+        self.app.call("submit_job", {"job_id": "j2", "type": "delivery_followthrough",
+                                     "params": dict(vendor="D", po_ref="PO-1", needed_by_day=10)})
+        self.app.eng.world.inject("fakeeta", "j2", self.app.day, "A", "Dispatch scheduled for day 3.")
+        self.app.call("advance_days", {"days": 1})
+        self.assertEqual(self.app.call("get_status", {"job_id": "j2"})["state"], "awaiting_vendor")
+
+    def test_lead_time_change_after_request_goes_to_a_person(self):
+        self.approve_flow()
+        self.app.eng.world.inject("slower", "j1", self.app.day, "B",
+                                  "Rate Rs 57,200 per tonne, freight Rs 14,000 total, delivery in 30 days.")
+        st = self.app.call("record_human_decision", {"job_id": "j1", "decision": "approve"})
+        self.assertEqual(st["state"], "handed_off")
+
+    def test_bad_params_are_refused(self):
+        base = dict(SCENARIO[0][3])
+        for i, bad in enumerate([dict(qty_tonnes=-5), dict(qty_tonnes="20"), dict(qty_tonnes=0), dict(needed_in_days=0),
+                                 dict(vendors="A"), dict(vendors=[]), dict(material="x\nBcc: evil"), dict(quote_deadline_days=-1),
+                                 dict(qty_tonnes=float("nan")), dict(qty_tonnes=True)]):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                self.app.call("submit_job", {"job_id": f"b{i}", "type": "rfq_followthrough", "params": {**base, **bad}})
+
+    def test_lead_time_equal_to_the_need_is_allowed(self):
+        self.app.call("submit_job", {"job_id": "j3", "type": "rfq_followthrough",
+                                     "params": dict(material="TMT", qty_tonnes=5, needed_in_days=7, vendors=["B"])})
+        self.app.call("advance_days", {"days": 8})
+        self.assertEqual(self.app.call("get_status", {"job_id": "j3"})["state"], "awaiting_approval")
+
+    def test_clock_reports_the_day_that_was_processed(self):
+        r = self.app.call("advance_days", {"days": 2})
+        self.assertEqual(r["day"], 2)
+        self.assertIn("j1:chase:B:1", self.keys())
+        self.assertEqual(self.app.call("get_status", {"job_id": "j1"})["day"], 2)
+
+    def test_acknowledged_vendor_is_not_chased_again_at_once(self):
+        self.app.call("advance_days", {"days": 5})
+        self.assertNotIn("j1:chase:B:2", self.keys())
+
+    def test_partial_reply_is_waited_on_not_evaluated_early(self):
+        self.app.call("submit_job", {"job_id": "j4", "type": "rfq_followthrough",
+                                     "params": dict(material="TMT", qty_tonnes=5, needed_in_days=12, vendors=["A", "C"])})
+        self.app.eng.world.inject("part", "j4", 0, "A", "Rate Rs 58,000 per tonne.")
+        self.app.call("advance_days", {"days": 1})
+        self.assertEqual(self.app.call("get_status", {"job_id": "j4"})["state"], "awaiting_quotes")
+        self.app.call("advance_days", {"days": 2})
+        st = self.app.call("get_status", {"job_id": "j4"})
+        self.assertEqual(st["state"], "awaiting_approval")
+        self.assertIn("of 2 quotes", st["answer"])
+
+    def test_extractor_runs_once_per_message(self):
+        with tempfile.TemporaryDirectory() as d:
+            eng = open_engine(d, "full", auto_approve=True)
+            calls = []
+            eng.extractor = lambda body: calls.append(body) or (None, False)
+            for _, jid, typ, params in SCENARIO:
+                eng.store.create_job(jid, typ, params, 0)
+            for day in range(0, 10):
+                eng.tick(day)
+            inbound = sum(1 for j in eng.store.jobs() for e in eng.store.events(j["id"]) if e["kind"] == "inbound")
+            self.assertEqual(len(calls), inbound)
+
+    def test_malformed_arguments_are_errors_not_crashes(self):
+        for args in ("x", ["a"], {"job_id": "j1", "type": "rfq_followthrough", "params": "oops"}):
+            out = handle(self.app, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                    "params": {"name": "submit_job", "arguments": args}})
+            self.assertTrue(out["result"]["isError"])
+        out = handle(self.app, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": "nope"})
+        self.assertIn("error", out)
+
     def test_report_is_readable_text(self):
         self.app.call("advance_days", {"days": 7})
         r = self.app.call("get_report", {"job_id": "j1"})["report"]

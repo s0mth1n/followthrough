@@ -1,6 +1,7 @@
 """MCP server (stdio, JSON-RPC 2.0) so a procurement agent such as Amber can hand off long jobs and poll them.
 State lives in FT_STATE (default ./state). The world behind it is the synthetic simulator."""
 import json
+import math
 import os
 import re
 import sys
@@ -36,6 +37,34 @@ TOOLS = {
 }
 
 
+SAFE_TEXT = re.compile(r"[A-Za-z0-9 ,.()/-]{1,60}")
+
+
+def number(params, name, lo, hi, whole=False):
+    v = params.get(name)
+    ok = isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and lo <= v <= hi
+    if not ok or (whole and int(v) != v):
+        raise ValueError(f"{name} must be a {'whole ' if whole else ''}number from {lo} to {hi}")
+
+
+def check_params(typ, p):
+    if typ == "rfq_followthrough":
+        if not isinstance(p.get("material"), str) or not SAFE_TEXT.fullmatch(p["material"]):
+            raise ValueError("material must be 1 to 60 letters, digits, spaces or , . ( ) / -")
+        number(p, "qty_tonnes", 0.001, 100000)
+        number(p, "needed_in_days", 1, 365, True)
+        number(p, "quote_deadline_days", 1, 60, True)
+        v = p.get("vendors")
+        if not isinstance(v, list) or not v or len(set(v)) != len(v) or any(x not in VENDORS for x in v):
+            raise ValueError(f"vendors must be a non-empty list of distinct known vendors from {sorted(VENDORS)}")
+    else:
+        if p.get("vendor") not in VENDORS:
+            raise ValueError(f"vendor must be one of {sorted(VENDORS)}")
+        if not isinstance(p.get("po_ref"), str) or not SAFE_TEXT.fullmatch(p["po_ref"]):
+            raise ValueError("po_ref must be 1 to 60 letters, digits, spaces or , . ( ) / -")
+        number(p, "needed_by_day", 0, 3650, True)
+
+
 class App:
     def __init__(self, state):
         self.state = state
@@ -53,12 +82,16 @@ class App:
         raise ValueError(f"unknown job_id {job_id!r}")
 
     def advance(self, n):
-        for _ in range(n):
-            self.eng.tick(self.day)
+        for _ in range(n):  # day.txt is the last day the engine processed
             Path(self.day_file).write_text(str(self.day + 1))
+            self.eng.tick(self.day)
 
     def call(self, name, a):
+        if not isinstance(a, dict):
+            raise ValueError("arguments must be an object")
         if name == "submit_job":
+            if not isinstance(a.get("params"), dict) or not isinstance(a.get("type"), str) or not isinstance(a.get("job_id"), str):
+                raise ValueError("job_id, type and params (an object) are required")
             typ, params = a["type"], {**DEFAULTS, **a["params"]}
             if not re.fullmatch(r"[A-Za-z0-9_-]+", a["job_id"]):
                 raise ValueError("job_id may only use letters, digits, - and _")
@@ -67,9 +100,7 @@ class App:
             missing = [k for k in REQUIRED[typ] if k not in params]
             if missing:
                 raise ValueError(f"missing params: {missing}")
-            bad = [v for v in params.get("vendors", [params.get("vendor")]) if v not in VENDORS]
-            if bad:
-                raise ValueError(f"unknown vendors {bad}; known: {sorted(VENDORS)}")
+            check_params(typ, params)
             if any(j["id"] == a["job_id"] for j in self.eng.store.jobs()):
                 raise ValueError("job_id already exists")
             self.eng.store.create_job(a["job_id"], typ, params, self.day)
@@ -85,6 +116,9 @@ class App:
             return {"day": self.day}
         if name == "record_human_decision":
             j = self.job(a["job_id"])
+            state = self.eng.status(j, self.day)["state"]
+            if state != "awaiting_approval":
+                raise ValueError(f"job is {state}, not waiting for approval; nothing recorded")
             body = "APPROVED" if a["decision"] == "approve" else "REJECTED"
             self.eng.world.inject("decision", j["id"], self.day, "human", body)
             self.eng.tick(self.day)
@@ -106,11 +140,13 @@ def handle(app, msg):
     elif method == "tools/list":
         res = {"tools": [{"name": n, "description": d, "inputSchema": s} for n, (d, s) in TOOLS.items()]}
     elif method == "tools/call":
-        p = msg.get("params", {})
+        p = msg.get("params")
+        if not isinstance(p, dict):
+            return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "params must be an object"}}
         try:
             out = app.call(p["name"], p.get("arguments", {}))
             res = {"content": [{"type": "text", "text": json.dumps(out)}], "structuredContent": out}
-        except (ValueError, KeyError) as e:
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
             res = {"content": [{"type": "text", "text": f"error: {e}"}], "isError": True}
     elif method == "ping":
         res = {}

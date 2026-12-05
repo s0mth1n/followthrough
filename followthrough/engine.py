@@ -1,6 +1,4 @@
 import json
-import os
-import signal
 
 from .jobs import REGISTRY, fold
 from .world import TransientError
@@ -8,28 +6,23 @@ from .world import TransientError
 MODES = ("naive", "checkpoint", "full")
 
 
-def maybe_crash(point, key):
-    """Test hook: FT_CRASH='after_send:po,...' SIGKILLs this process at that point for a matching key."""
-    for spec in filter(None, os.environ.get("FT_CRASH", "").split(",")):
-        where, _, needle = spec.partition(":")
-        if where == point and (key == needle[1:] if needle.startswith("=") else needle in key):
-            os.kill(os.getpid(), signal.SIGKILL)
-
-
 class Engine:
     """mode full: outbox + reconcile (the product). checkpoint: durable log, unsafe effects.
     naive: in-memory log, unsafe effects. Same decision logic in all three."""
 
-    def __init__(self, store, world, mode="full", extractor=None):
+    def __init__(self, store, world, mode="full", extractor=None, hook=None):
         assert mode in MODES
-        self.store, self.world, self.mode, self.extractor = store, world, mode, extractor
+        self.store, self.world, self.mode, self.extractor, self.hook = store, world, mode, extractor, hook
 
     def tick(self, day):
         for job in self.store.jobs():
             self.step(job, day)
 
     def step(self, job, day):
+        seen = {x["data"].get("msg_id") for x in self.store.events(job["id"]) if x["kind"] == "inbound"}
         for m in self.world.poll(day, job["id"]):
+            if m["msg_id"] in seen:
+                continue
             if self.extractor:  # the model's reading is logged as an event, so replays never call it again
                 m = {**m, "parsed": self.extractor(m["body"])}
             self.store.add_event(job["id"], m["day"], "inbound", m, uniq=f"{job['id']}:{m['msg_id']}")
@@ -47,7 +40,8 @@ class Engine:
             if row and row[0] == "done":
                 return
             self.store.outbox_intend(job["id"], action)
-            maybe_crash("after_intent", key)
+            if self.hook:
+                self.hook("after_intent", key)
         for _ in range(3 if self.mode == "full" else 2):
             try:
                 # full: ask the gateway first, so a send that landed before a crash or timeout is never repeated
@@ -59,7 +53,8 @@ class Engine:
                     self.store.outbox_failed(key, str(e))
         else:
             return
-        maybe_crash("after_send", key)
+        if self.hook:
+            self.hook("after_send", key)
         if self.mode == "full":
             self.store.complete(job["id"], action, result, day)
         else:

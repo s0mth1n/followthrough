@@ -64,6 +64,8 @@ class RfqFollowthrough:
             if not q and not part:
                 q, part = parse_quote(e["data"]["body"])
             v = e["data"]["sender"]
+            if v not in st["job"]["params"]["vendors"]:
+                continue  # only the vendors this job asked can quote
             if q:
                 quotes[v] = {**q, "event": e["id"], "day": e["day"]}
                 partial.pop(v, None)
@@ -97,10 +99,11 @@ class RfqFollowthrough:
                     continue
                 n = sum(k("chase", v, str(i)) in done for i in (1, 2))
                 last = done[k("chase", v, str(n))]["day"] if n else done[k("rfq", v)]["day"]
+                last = max([last] + [e["day"] for e in st["inbound"] if e["data"]["sender"] == v])  # an ack counts as contact
                 if n < 2 and day >= last + 2:
                     out.append(act(k("chase", v, str(n + 1)), "send_email", v, f"chase{n + 1}",
                                    f"Following up on our RFQ for {p['material']}. Please send your quote."))
-            if len(quotes) + len(partial) == len(p["vendors"]) or day >= j["created_day"] + p["quote_deadline_days"]:
+            if len(quotes) == len(p["vendors"]) or day >= j["created_day"] + p["quote_deadline_days"]:
                 out += cls.evaluate(st, quotes, partial, k)
             return out
         if k("approval") in done and k("handoff") not in done and not any(x.startswith(k("po")) for x in done):
@@ -119,7 +122,7 @@ class RfqFollowthrough:
     def await_approval(st, quotes, k, day):
         ask = st["done"][k("approval")]
         rec = ask["action"]["payload"]
-        reply = [e for e in st["inbound"] if e["data"]["sender"] in APPROVERS]
+        reply = [e for e in st["inbound"] if e["data"]["sender"] in APPROVERS and e["id"] > ask["event"]]
         if not reply:
             age = day - ask["day"]
             if age >= 4 and k("approval", "escalate") not in st["done"]:
@@ -133,14 +136,14 @@ class RfqFollowthrough:
                             ask["action"]["sources"], reason="approval pending")]
             return []
         last = reply[-1]
-        if "APPROVED" not in last["data"]["body"].upper():
-            return [act(k("handoff"), "notify_human", "human", "handoff", "Approval was declined, nothing ordered.",
+        if last["data"]["body"].strip().upper() != "APPROVED":  # exact word from the approver channel, nothing else counts
+            return [act(k("handoff"), "notify_human", "human", "handoff", "Approval was declined or not understood, nothing ordered.",
                         [last["id"]], reason="approval declined")]
         now = quotes.get(rec["recommend"])
-        if not now or (now["rate"], now["freight"]) != tuple(rec["snap"]):
+        if not now or (now["rate"], now["freight"], now["lead_days"]) != tuple(rec["snap"]):
             return [act(k("handoff"), "notify_human", "human", "handoff",
-                        "The vendor changed its price after approval was requested. Nothing ordered, re-check needed.",
-                        [last["id"], now["event"]] if now else [last["id"]], reason="price changed after approval request")]
+                        "The vendor changed its price or lead time after approval was requested. Nothing ordered, re-check needed.",
+                        [last["id"], now["event"]] if now else [last["id"]], reason="price or lead time changed after approval request")]
         if now.get("valid_days") is not None and day > now["day"] + now["valid_days"]:
             return [act(k("handoff"), "notify_human", "human", "handoff",
                         f"The approved quote expired on day {now['day'] + now['valid_days']}. Nothing ordered, ask the vendor to confirm.",
@@ -151,7 +154,7 @@ class RfqFollowthrough:
     @staticmethod
     def evaluate(st, quotes, partial, k):
         p = st["job"]["params"]
-        ok = {v: q for v, q in quotes.items() if q["lead_days"] <= p["needed_in_days"] - 1}
+        ok = {v: q for v, q in quotes.items() if q["lead_days"] <= p["needed_in_days"]}
         src = [q["event"] for q in quotes.values()] + list(partial.values())
         if not ok:
             reason = "no quote meets the lead-time need" if quotes else "no vendor sent a usable quote"
@@ -168,7 +171,7 @@ class RfqFollowthrough:
         # a PO cannot be undone, so a person always signs off first
         return [act(k("approval"), "request_approval", "human", "approval", f"Approve order to {nm(best)}? {why}.",
                     src, recommend=best, amount=landed[best], confidence=conf, why=why,
-                    snap=[ok[best]["rate"], ok[best]["freight"]])]
+                    snap=[ok[best]["rate"], ok[best]["freight"], ok[best]["lead_days"]])]
 
     @classmethod
     def plan(cls, st):
@@ -215,6 +218,8 @@ class DeliveryFollowthrough:
     @staticmethod
     def eta(st):
         for e in reversed(st["inbound"]):
+            if e["data"]["sender"] != st["job"]["params"]["vendor"]:
+                continue
             m = re.search(r"dispatch\D{0,40}day (\d+)", e["data"]["body"], re.I)
             if m:
                 return int(m[1]), e["id"]

@@ -3,6 +3,7 @@ import argparse
 import os
 from pathlib import Path
 
+from .crashtest import maybe_crash
 from .engine import Engine
 from .store import Store
 from .world import World
@@ -18,7 +19,8 @@ SCENARIO = [
 def open_engine(state_dir, mode, auto_approve=False):
     os.makedirs(state_dir, exist_ok=True)
     store = Store(":memory:" if mode == "naive" else os.path.join(state_dir, "store.db"))
-    return Engine(store, World(os.path.join(state_dir, "world.db"), auto_approve=auto_approve), mode)
+    return Engine(store, World(os.path.join(state_dir, "world.db"), auto_approve=auto_approve), mode,
+                  hook=maybe_crash if os.environ.get("FT_CRASH") else None)
 
 
 def main(argv=None):
