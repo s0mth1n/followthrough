@@ -63,6 +63,7 @@ Python 3.10+, standard library only.
 
 ```
 python -m followthrough.demo          # the comparison above
+python -m followthrough.chaos         # one kill at every action boundary (about 10 s)
 python -m unittest discover -s tests -t .
 python -m followthrough.mcp_server    # MCP over stdio, state in $FT_STATE (default ./state)
 ```

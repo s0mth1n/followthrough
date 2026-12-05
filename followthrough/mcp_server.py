@@ -116,7 +116,10 @@ class App:
             return {"day": self.day, "jobs": [{k: v for k, v in self.eng.status(j, self.day).items()
                                                if k in ("job_id", "type", "state", "confidence")} for j in self.eng.store.jobs()]}
         if name == "advance_days":
-            self.advance(a["days"])
+            n = a.get("days")
+            if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= 60:
+                raise ValueError("days must be a whole number from 1 to 60")
+            self.advance(n)
             return {"day": self.day}
         if name == "record_human_decision":
             j = self.job(a["job_id"])
@@ -144,11 +147,13 @@ class App:
 
 
 def handle(app, msg):
+    if not isinstance(msg, dict):
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request: expected an object"}}
     mid, method = msg.get("id"), msg.get("method")
     if mid is None:
         return None
     if method == "initialize":
-        res = {"protocolVersion": msg.get("params", {}).get("protocolVersion", "2025-03-26"),
+        res = {"protocolVersion": (msg.get("params") if isinstance(msg.get("params"), dict) else {}).get("protocolVersion", "2025-03-26"),
                "capabilities": {"tools": {}}, "serverInfo": {"name": "followthrough", "version": "0.1.0"}}
     elif method == "tools/list":
         res = {"tools": [{"name": n, "description": d, "inputSchema": s} for n, (d, s) in TOOLS.items()]}

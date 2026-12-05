@@ -400,3 +400,25 @@ class AuditAndBoard(unittest.TestCase):
             run_mode("full", d, crashes=["after_send:=rfq-steel:po:B"], quiet=True)
             a = open_engine(os.path.join(d, "full"), "full", auto_approve=True).audit()
         self.assertIsNone(a["log_broken_at"])
+
+
+class McpEdges(unittest.TestCase):
+    def test_a_non_object_message_is_an_invalid_request_not_a_crash(self):
+        with tempfile.TemporaryDirectory() as d:
+            app = App(d)
+            for bad in ([1, 2], "x", 7, None):
+                r = handle(app, bad)
+                self.assertEqual(r["error"]["code"], -32600, bad)
+
+    def test_initialize_survives_null_params(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = handle(App(d), {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": None})
+            self.assertIn("result", r)
+
+    def test_advance_days_enforces_its_own_limits(self):
+        with tempfile.TemporaryDirectory() as d:
+            app = App(d)
+            for bad in (0, -1, 61, 1000, "3", 2.5, True, None):
+                with self.assertRaises(ValueError, msg=repr(bad)):
+                    app.call("advance_days", {"days": bad})
+            self.assertEqual(app.call("advance_days", {"days": 60})["day"], 60)
