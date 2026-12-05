@@ -26,26 +26,26 @@ Two job types share the engine: `rfq_followthrough` and `delivery_followthrough`
 
 ```
 mode        kills  emails  dup emails  POs  dup POs
-naive           3      26          14    2        1
-checkpoint      3      16           3    2        1
-full            4      13           0    1        0
+naive           3      23          14    1        0
+checkpoint      3      15           3    2        1
+full            4      12           0    1        0
 ```
 
 - `naive`: state in memory. Every kill restarts the jobs and re-sends.
 - `checkpoint`: durable log, no outbox. A kill between send and save duplicates it, including a PO.
 - `full`: the outbox. Four kills, two gateway faults, zero duplicates, one PO.
 
-The scenario: three vendors quote steel. One answers late and only after a chase, one is too slow on delivery (lead 16 days against a need of 12) and is excluded, one wins on landed cost. A PO always needs a human yes. The approver is on leave: a reminder goes out at day 7, the request escalates to a backup approver at day 9, the backup approves on day 10, then the PO goes out. If the winning vendor's price changes after the request, or its quote has expired ("valid 7 days" from the reply day), the job hands off to a person instead of ordering. A second job, a delivery confirmation, ends with a schedule-risk handoff because the vendor dispatch day is after the site date.
+The scenario: three vendors quote steel. One answers late and only after a chase, one is too slow on delivery (lead 16 days against a need of 12) and is excluded, one wins on landed cost. A PO always needs a human yes. The approver is on leave: a reminder goes out at day 7, the request escalates to a backup approver at day 9, the backup approves on day 10, then the PO goes out. If the winning vendor's price or lead time changes after the request, or its quote has expired ("valid 7 days" from the reply day), the job hands off to a person instead of ordering. A second job, a delivery confirmation, ends with a schedule-risk handoff because the vendor dispatch day is after the site date.
 
 ### Chaos test
 
-`python -m followthrough.chaos` kills the process once at every action boundary (14 actions in a clean run) and compares each run with a clean run.
+`python -m followthrough.chaos` kills the process once at every action boundary (13 actions in a clean run) and compares each run with a clean run.
 
 ```
 mode        no-kill dups  kill points  more dups than no-kill  end state differs
-full                   0           28                       0                  0
-checkpoint             1           14                      14                  0
-naive                  1           14                      14                  0
+full                   0           26                       0                  0
+checkpoint             1           13                      13                  0
+naive                  1           13                      13                  0
 ```
 
 ## Run it
@@ -65,6 +65,8 @@ MCP tools: `submit_job`, `get_status`, `list_jobs`, `advance_days`, `record_huma
  "confidence": 0.9, "handoff": {"needed": true, "reason": "order needs human approval"},
  "sources": [{"event_id": 18, "day": 5, "kind": "inbound", "excerpt": "Rate Rs 57,200 per tonne, ..."}], ...}
 ```
+
+Only the approver channel can approve, and only the exact word APPROVED counts. Replies from anyone who is not a vendor on the job are logged and ignored. A vendor that acknowledges ("will revert shortly") is not chased again until two days after that message, and a job waits for a vendor that sent a partial reply until the quote deadline.
 
 A partial reply (a rate but no freight, say) gets one follow-up that names exactly the missing fields, instead of a generic chase. Nothing missing is filled in.
 
