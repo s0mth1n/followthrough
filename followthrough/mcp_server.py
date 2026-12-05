@@ -31,6 +31,8 @@ TOOLS = {
                               {"type": "object", "required": ["job_id", "decision"],
                                "properties": {"job_id": {"type": "string"}, "decision": {"enum": ["approve", "reject"]}}}),
     "get_board": ("Every job in a project manager's words: needs action, at risk (with days late), unconfirmed (with days left), confirmed.", OBJ),
+    "get_digest": ("What happened since a given day: replies and actions in order, and which jobs need a person now.",
+                   {"type": "object", "required": ["since_day"], "properties": {"since_day": {"type": "integer", "minimum": 0}}}),
     "audit": ("Compare the engine's ledger with the target system's own records: orphaned effects, unconfirmed actions, duplicates.", OBJ),
     "get_report": ("Plain-text trail for a project manager: plan, every reply and every action in order.",
                    {"type": "object", "required": ["job_id"], "properties": {"job_id": {"type": "string"}}}),
@@ -127,6 +129,11 @@ class App:
             return self.eng.status(j, self.day)
         if name == "get_board":
             return {"day": self.day, "board": self.eng.board(self.day)}
+        if name == "get_digest":
+            sd = a.get("since_day")
+            if isinstance(sd, bool) or not isinstance(sd, int) or sd < 0:
+                raise ValueError("since_day must be a whole number, 0 or more")
+            return self.eng.digest(sd, self.day)
         if name == "audit":
             return self.eng.audit()
         if name == "get_report":

@@ -269,7 +269,7 @@ class Mcp(unittest.TestCase):
     def test_flow_with_manual_approval(self):
         with tempfile.TemporaryDirectory() as d:
             app = App(d)
-            self.assertEqual(len(self.rpc(app, "tools/list")["result"]["tools"]), 9)
+            self.assertEqual(len(self.rpc(app, "tools/list")["result"]["tools"]), 10)
             params = SCENARIO[0][3]
             r = self.rpc(app, "tools/call", {"name": "submit_job", "arguments": {"job_id": "j1", "type": "rfq_followthrough", "params": params}})
             self.assertEqual(r["result"]["structuredContent"]["state"], "awaiting_quotes")
@@ -358,3 +358,21 @@ class AuditAndBoard(unittest.TestCase):
         self.app.call("advance_days", {"days": 7})
         row = [r for r in self.app.call("get_board", {})["board"] if r["job_id"] == "j1"][0]
         self.assertEqual(row["bucket"], "needs_action")
+
+    def test_digest_lists_only_what_happened_since_a_day(self):
+        self.app.call("advance_days", {"days": 8})
+        d = self.app.call("get_digest", {"since_day": 5})
+        self.assertTrue(d["items"])
+        self.assertTrue(all(i["day"] > 5 for i in d["items"]))
+        kinds = {i["what"] for i in d["items"]}
+        self.assertIn("action", kinds)
+        self.assertIn("j1", {i["job_id"] for i in d["items"]})
+        self.assertEqual(d["needs_action"], [r["job_id"] for r in self.app.call("get_board", {})["board"]
+                                              if r["bucket"] == "needs_action"])
+        self.assertEqual(self.app.call("get_digest", {"since_day": 99})["items"], [])
+
+    def test_digest_rejects_a_bad_day(self):
+        with self.assertRaises(ValueError):
+            self.app.call("get_digest", {"since_day": "yesterday"})
+        with self.assertRaises(ValueError):
+            self.app.call("get_digest", {"since_day": -1})

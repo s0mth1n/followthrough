@@ -50,7 +50,9 @@ naive                  1           13                      13                  0
 
 `audit` is the check that does not trust the engine. It lists every action the engine says it did, then compares that with what the target system (here the simulated mail and ERP gateway) actually holds. It reports orphaned effects (the target has it, the ledger does not), unconfirmed actions (the ledger says done, the target has nothing), duplicates and anything still in flight. After every kill in `full` mode the audit is clean. After a kill in `checkpoint` mode it is not: 13 of 13. A ledger that says "done" is not proof; the target is the oracle. (The naive mode keeps no ledger across restarts, so there is nothing to audit.) The idea of checking against a target-side record follows the fault-injection study at https://arxiv.org/abs/2611.23353v2, which separates duplicate suppression from recovery.
 
-### Board for a project manager
+### Digest and board for a project manager
+
+`get_digest(since_day)` lists every reply and action after that day in order, with event ids, and names the jobs that need a person now.
 
 `get_board` sorts every job into needs action, at risk, unconfirmed or confirmed, with the number that matters: days late for a delivery whose dispatch date is after the site need, days left for one that has no date yet, and the event ids it rests on. Example from the demo: "PO-2041 dispatches day 13, 3 days after the site needs it (day 10)".
 
@@ -65,7 +67,7 @@ python -m unittest discover -s tests -t .
 python -m followthrough.mcp_server    # MCP over stdio, state in $FT_STATE (default ./state)
 ```
 
-MCP tools: `submit_job`, `get_status`, `list_jobs`, `advance_days`, `record_human_decision`, `get_report`, `get_event_log`, `get_board`, `audit` (9 tools). `get_status` also carries the job `plan`. It returns text and `structuredContent`:
+MCP tools: `submit_job`, `get_status`, `list_jobs`, `advance_days`, `record_human_decision`, `get_report`, `get_event_log`, `get_board`, `audit`, `get_digest` (10 tools). `get_status` also carries the job `plan`. It returns text and `structuredContent`:
 
 ```
 {"state": "awaiting_approval", "answer": "Approve order to B? B lowest landed cost Rs 1,158,000 among 2 compliant of 3 quotes.",

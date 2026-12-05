@@ -133,3 +133,21 @@ class Engine:
         order = {"needs_action": 0, "at_risk": 1, "unconfirmed": 2, "confirmed": 3}
         rows.sort(key=lambda r: order[r["bucket"]])
         return rows
+
+    def digest(self, since_day, day):
+        """What happened since a given day, in order, plus who needs a person now."""
+        items = []
+        for job in self.store.jobs():
+            for e in self.store.events(job["id"]):
+                if e["day"] <= since_day:
+                    continue
+                if e["kind"] == "inbound":
+                    items.append(dict(day=e["day"], job_id=job["id"], what="reply", event_id=e["id"],
+                                      text=f"{e['data']['sender']}: {e['data']['body'][:80]}"))
+                elif e["kind"] == "action_done":
+                    a = e["data"]["action"]
+                    items.append(dict(day=e["day"], job_id=job["id"], what="action", event_id=e["id"],
+                                      text=f"{a['kind']} to {a['payload']['to']} ({a['key']})"))
+        items.sort(key=lambda i: (i["day"], i["event_id"]))
+        return dict(since_day=since_day, day=day, items=items,
+                    needs_action=[r["job_id"] for r in self.board(day) if r["bucket"] == "needs_action"])
