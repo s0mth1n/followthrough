@@ -2,8 +2,6 @@
 
 Kaya AI Grand Challenge, Track 01, challenge 1.3: work that takes days, not minutes.
 
-**Team:** [TEAM MEMBER NAMES AND COLLEGES, fill in before submitting]
-
 followthrough is an agent Amber can call over MCP to run procurement jobs that take days: request quotes, chase vendors who go quiet, compare what comes back, ask a person to approve, place the order, and tell the losing vendors. It can be killed at any moment and restarted without sending a second email or placing a second order.
 
 ## The problem
