@@ -12,7 +12,7 @@ CRASHES = ["after_send:rfq-steel:rfq:C", "after_send:chase:B:1", "after_send:po"
 LAST_DAY = 14
 
 
-def run_mode(mode, root, crashes=CRASHES):
+def run_mode(mode, root, crashes=CRASHES, quiet=False):
     state = os.path.join(root, mode)
     shutil.rmtree(state, ignore_errors=True)
     os.makedirs(state)
@@ -26,7 +26,8 @@ def run_mode(mode, root, crashes=CRASHES):
         assert r.returncode == -9, f"unexpected exit {r.returncode}"
         day = int(Path(state, "day.txt").read_text())
         kills.append((queue.pop(0), day))
-        print(f"[{mode}] SIGKILL at {kills[-1][0]} on day {day}, restarting", flush=True)
+        if not quiet:
+            print(f"[{mode}] SIGKILL at {kills[-1][0]} on day {day}, restarting", flush=True)
     eng = open_engine(state, mode, auto_approve=True)
     out = eng.world.report()
     out.update(mode=mode, kills=len(kills), kill_log=kills)
@@ -46,6 +47,10 @@ def main():
             print(f"{r['mode']} sent twice:", ", ".join(r["duplicated_keys"]))
     Path(root, "results.json").write_text(json.dumps(results, indent=1))
     full = results[-1]
+    eng = open_engine(os.path.join(root, "full"), "full", auto_approve=True)
+    print()
+    print(eng.report(eng.store.jobs()[0], LAST_DAY))
+    print()
     for j in full["jobs"]:
         print(f"[{j['job_id']}] {j['state']}: {j['answer']} (confidence {j['confidence']}, {len(j['sources'])} sources)")
 

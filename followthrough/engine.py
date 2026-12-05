@@ -12,7 +12,7 @@ def maybe_crash(point, key):
     """Test hook: FT_CRASH='after_send:po,...' SIGKILLs this process at that point for a matching key."""
     for spec in filter(None, os.environ.get("FT_CRASH", "").split(",")):
         where, _, needle = spec.partition(":")
-        if where == point and needle in key:
+        if where == point and (key == needle[1:] if needle.startswith("=") else needle in key):
             os.kill(os.getpid(), signal.SIGKILL)
 
 
@@ -20,9 +20,9 @@ class Engine:
     """mode full: outbox + reconcile (the product). checkpoint: durable log, unsafe effects.
     naive: in-memory log, unsafe effects. Same decision logic in all three."""
 
-    def __init__(self, store, world, mode="full"):
+    def __init__(self, store, world, mode="full", extractor=None):
         assert mode in MODES
-        self.store, self.world, self.mode = store, world, mode
+        self.store, self.world, self.mode, self.extractor = store, world, mode, extractor
 
     def tick(self, day):
         for job in self.store.jobs():
@@ -30,6 +30,8 @@ class Engine:
 
     def step(self, job, day):
         for m in self.world.poll(day, job["id"]):
+            if self.extractor:  # the model's reading is logged as an event, so replays never call it again
+                m = {**m, "parsed": self.extractor(m["body"])}
             self.store.add_event(job["id"], m["day"], "inbound", m, uniq=f"{job['id']}:{m['msg_id']}")
         if self.mode == "full":
             for action in self.store.pending(job["id"]):
@@ -72,4 +74,19 @@ class Engine:
                         for i in s["sources"] if i in events]
         s["actions"] = [dict(key=d["action"]["key"], kind=d["action"]["kind"], to=d["action"]["payload"]["to"],
                              day=d["day"], event_id=d["event"]) for d in st["done"].values()]
+        s["plan"] = REGISTRY[job["type"]].plan(st)
         return dict(job_id=job["id"], type=job["type"], day=day, synthetic_data=True, **s)
+
+    def report(self, job, day):
+        """Plain-text trail a project manager can read top to bottom."""
+        s = self.status(job, day)
+        lines = [f"Job {s['job_id']} ({s['type']}), day {day}: {s['state']}", s["answer"],
+                 f"Confidence: {s['confidence']}. Needs a person: {'yes, ' + str(s['handoff'].get('reason')) if s['handoff']['needed'] else 'no'}.",
+                 "", "Plan:"] + [f"  [{p['status']}] {p['step']}" for p in s["plan"]] + ["", "Trail:"]
+        for e in self.store.events(job["id"]):
+            if e["kind"] == "inbound":
+                lines.append(f"  day {e['day']:>2}  reply from {e['data']['sender']}: {e['data']['body'][:70]}")
+            elif e["kind"] == "action_done":
+                a = e["data"]["action"]
+                lines.append(f"  day {e['day']:>2}  {a['kind']} to {a['payload']['to']} ({a['key']})")
+        return "\n".join(lines)

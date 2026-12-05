@@ -22,7 +22,8 @@ SCRIPTS = {  # purpose -> [(delay_days, kind, extra)]
     "B": {"chase1": [(1, "ack"), (3, "quote")]},
     "C": {"rfq": [(1, "quote")]},
     "D": {"confirm_request": [(2, "eta")]},
-    "human": {"approval": [(1, "approve")]},
+    "human": {"approval": []},  # on leave: never answers
+    "backup_approver": {"approval": [(1, "approve")]},
 }
 DEFAULT_FAULTS = [("confirm", "timeout_after_delivery", 1), ("award", "fail_before", 1)]
 
@@ -76,7 +77,7 @@ class World:
         return {"delivered": True}
 
     def _react(self, job_id, to_id, purpose, day):
-        if to_id == "human" and not self.auto_approve:
+        if to_id in ("human", "backup_approver") and not self.auto_approve:
             return
         for delay, kind in SCRIPTS.get(to_id, {}).get(purpose, []):
             self.inject(f"{to_id}:{purpose}:{kind}", job_id, day + delay, to_id, render(to_id, kind))

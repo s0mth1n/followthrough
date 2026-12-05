@@ -2,6 +2,8 @@
 Nothing here touches the outside world, so a restart can always rebuild state from the log."""
 import re
 
+from .world import VENDORS
+
 NUM = r"([\d,]+(?:\.\d+)?)"
 
 
@@ -15,6 +17,10 @@ def parse_quote(body):
         return {"rate": float(rate[1].replace(",", "")), "freight": float(freight[1].replace(",", "")),
                 "lead_days": int(lead[1])}, False
     return None, any(found)
+
+
+def nm(v):
+    return VENDORS.get(v, v)
 
 
 def fold(events, job):
@@ -47,7 +53,9 @@ class RfqFollowthrough:
     def quotes(st):
         quotes, partial = {}, {}
         for e in st["inbound"]:
-            q, part = parse_quote(e["data"]["body"])
+            q, part = e["data"].get("parsed") or (None, False)
+            if not q and not part:
+                q, part = parse_quote(e["data"]["body"])
             v = e["data"]["sender"]
             if q:
                 quotes[v] = {**q, "event": e["id"], "day": e["day"]}
@@ -82,14 +90,7 @@ class RfqFollowthrough:
                 out += cls.evaluate(st, quotes, partial, k)
             return out
         if k("approval") in done and k("handoff") not in done and not any(x.startswith(k("po")) for x in done):
-            reply = [e for e in st["inbound"] if e["data"]["sender"] == "human"]
-            if reply:
-                rec = done[k("approval")]["action"]["payload"]
-                if "APPROVED" in reply[-1]["data"]["body"].upper():
-                    return [act(k("po", rec["recommend"]), "place_po", rec["recommend"], "po", "",
-                                [reply[-1]["id"], *done[k("approval")]["action"]["sources"]], amount=rec["amount"])]
-                return [act(k("handoff"), "notify_human", "human", "handoff", "Approval was declined, nothing ordered.",
-                            [reply[-1]["id"]], reason="approval declined")]
+            return cls.await_approval(st, quotes, k, day)
         po = [x for x in done if x.startswith(k("po"))]
         if po:
             winner = po[0].split(":")[-1]
@@ -99,6 +100,35 @@ class RfqFollowthrough:
                 elif v != winner and k("regret", v) not in done:
                     out.append(act(k("regret", v), "send_email", v, "regret", "Thanks for quoting. We went with another vendor."))
         return out
+
+    @staticmethod
+    def await_approval(st, quotes, k, day):
+        ask = st["done"][k("approval")]
+        rec = ask["action"]["payload"]
+        reply = [e for e in st["inbound"] if e["data"]["sender"] in APPROVERS]
+        if not reply:
+            age = day - ask["day"]
+            if age >= 4 and k("approval", "escalate") not in st["done"]:
+                return [act(k("approval", "escalate"), "request_approval", "backup_approver", "approval",
+                            f"Approver has not answered in {age} days. " + ask["action"]["payload"]["body"],
+                            ask["action"]["sources"], recommend=rec["recommend"], amount=rec["amount"],
+                            confidence=rec["confidence"], why=rec["why"], snap=rec["snap"])]
+            if age >= 2 and k("approval", "remind") not in st["done"]:
+                return [act(k("approval", "remind"), "notify_human", "human", "reminder",
+                            "Reminder, order approval is waiting: " + ask["action"]["payload"]["body"],
+                            ask["action"]["sources"], reason="approval pending")]
+            return []
+        last = reply[-1]
+        if "APPROVED" not in last["data"]["body"].upper():
+            return [act(k("handoff"), "notify_human", "human", "handoff", "Approval was declined, nothing ordered.",
+                        [last["id"]], reason="approval declined")]
+        now = quotes.get(rec["recommend"])
+        if not now or (now["rate"], now["freight"]) != tuple(rec["snap"]):
+            return [act(k("handoff"), "notify_human", "human", "handoff",
+                        "The vendor changed its price after approval was requested. Nothing ordered, re-check needed.",
+                        [last["id"], now["event"]] if now else [last["id"]], reason="price changed after approval request")]
+        return [act(k("po", rec["recommend"]), "place_po", rec["recommend"], "po", "",
+                    [last["id"], *ask["action"]["sources"]], amount=rec["amount"], confidence=rec["confidence"], why=rec["why"])]
 
     @staticmethod
     def evaluate(st, quotes, partial, k):
@@ -113,14 +143,30 @@ class RfqFollowthrough:
         best = ranked[0]
         gap = (landed[ranked[1]] - landed[best]) / landed[ranked[1]] if len(ranked) > 1 else 0
         conf = confidence(list(ok), list(partial), p["needed_in_days"] - ok[best]["lead_days"], gap)
-        why = f"{best} lowest landed cost Rs {landed[best]:,.0f} among {len(ok)} compliant of {len(quotes)} quotes"
+        why = f"{nm(best)} lowest landed cost Rs {landed[best]:,.0f} among {len(ok)} compliant of {len(quotes)} quotes"
         if conf < 0.5:
             return [act(k("handoff"), "notify_human", "human", "handoff", f"Low confidence ({conf}): {why}.", src,
                         reason="low confidence", confidence=conf)]
-        if landed[best] > p["approval_limit"]:
-            return [act(k("approval"), "request_approval", "human", "approval", f"Approve order to {best}? {why}.",
-                        src, recommend=best, amount=landed[best], confidence=conf, why=why)]
-        return [act(k("po", best), "place_po", best, "po", "", src, amount=landed[best], confidence=conf, why=why)]
+        # a PO cannot be undone, so a person always signs off first
+        return [act(k("approval"), "request_approval", "human", "approval", f"Approve order to {nm(best)}? {why}.",
+                    src, recommend=best, amount=landed[best], confidence=conf, why=why,
+                    snap=[ok[best]["rate"], ok[best]["freight"]])]
+
+    @classmethod
+    def plan(cls, st):
+        done, jid, p = st["done"], st["job"]["id"], st["job"]["params"]
+        quotes, partial = cls.quotes(st)
+        has = lambda pre: any(x.startswith(jid + ":" + pre) for x in done)
+        closed = has("handoff")
+        steps = [("Send RFQs to vendors", "done" if all(f"{jid}:rfq:{v}" in done for v in p["vendors"]) else "pending"),
+                 ("Collect quotes, chase quiet vendors", "done" if has("approval") or closed or has("po") else
+                  f"waiting ({len(quotes)}/{len(p['vendors'])} in)"),
+                 ("Compare and recommend", "done" if has("approval") or has("po") else "blocked" if closed else "pending"),
+                 ("Human approval", "done" if has("po") else "blocked" if closed else
+                  "waiting" if has("approval") else "pending"),
+                 ("Place order", "done" if has("po") else "blocked" if closed else "pending"),
+                 ("Tell vendors", "done" if has("award") and has("regret") else "pending")]
+        return [dict(step=s, status=t) for s, t in steps]
 
     @classmethod
     def summary(cls, st, day):
@@ -134,7 +180,7 @@ class RfqFollowthrough:
         if po:
             pl = po[0]["action"]["payload"]
             rec = appr[0]["action"]["payload"] if appr else pl
-            return dict(state="ordered", answer=f"PO placed with {pl['to']} for Rs {pl['amount']:,.0f}. {rec.get('why', '')}",
+            return dict(state="ordered", answer=f"PO placed with {nm(pl['to'])} for Rs {pl['amount']:,.0f}. {rec.get('why', '')}",
                         confidence=rec.get("confidence"), handoff=dict(needed=False), sources=po[0]["action"]["sources"])
         if appr:
             pl = appr[0]["action"]["payload"]
@@ -183,6 +229,14 @@ class DeliveryFollowthrough:
         return []
 
     @classmethod
+    def plan(cls, st):
+        done, jid = st["done"], st["job"]["id"]
+        got, closed = cls.eta(st), (jid + ":handoff") in done
+        return [dict(step="Ask vendor for dispatch date", status="done" if jid + ":confirm" in done else "pending"),
+                dict(step="Get a dispatch date (chase if quiet)", status="done" if got else "blocked" if closed else "waiting"),
+                dict(step="Check date against site need", status="done" if got else "pending")]
+
+    @classmethod
     def summary(cls, st, day):
         done, jid = st["done"], st["job"]["id"]
         hand = done.get(jid + ":handoff")
@@ -198,4 +252,5 @@ class DeliveryFollowthrough:
                     handoff=dict(needed=False), sources=[])
 
 
+APPROVERS = ("human", "backup_approver")
 REGISTRY = {"rfq_followthrough": RfqFollowthrough, "delivery_followthrough": DeliveryFollowthrough}

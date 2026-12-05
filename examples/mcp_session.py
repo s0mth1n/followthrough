@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 
-PARAMS = dict(material="TMT Fe500D", qty_tonnes=20, needed_in_days=12, approval_limit=1_000_000,
+PARAMS = dict(material="TMT Fe500D", qty_tonnes=20, needed_in_days=12,
               vendors=["A", "B", "C"], quote_deadline_days=7)
 proc = subprocess.Popen([sys.executable, "-m", "followthrough.mcp_server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                         text=True, env=dict(os.environ, FT_STATE=tempfile.mkdtemp()))

@@ -9,7 +9,7 @@ from .world import World
 
 SCENARIO = [
     (0, "rfq-steel", "rfq_followthrough", dict(
-        material="TMT Fe500D", qty_tonnes=20, needed_in_days=12, approval_limit=1_000_000,
+        material="TMT Fe500D", qty_tonnes=20, needed_in_days=12,
         vendors=["A", "B", "C"], quote_deadline_days=7)),
     (3, "delivery-cement", "delivery_followthrough", dict(vendor="D", po_ref="PO-2041", needed_by_day=10)),
 ]
