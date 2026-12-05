@@ -376,3 +376,27 @@ class AuditAndBoard(unittest.TestCase):
             self.app.call("get_digest", {"since_day": "yesterday"})
         with self.assertRaises(ValueError):
             self.app.call("get_digest", {"since_day": -1})
+
+    def test_audit_detects_an_edited_log_entry(self):
+        self.app.call("advance_days", {"days": 8})
+        db = self.app.eng.store.db
+        eid = db.execute("SELECT id FROM events WHERE kind='inbound' ORDER BY id LIMIT 1").fetchone()[0]
+        db.execute("UPDATE events SET data=replace(data, 'Rs', 'Rx') || ' ' WHERE id=?", (eid,))
+        a = self.app.call("audit", {})
+        self.assertFalse(a["clean"])
+        self.assertEqual(a["log_broken_at"], eid)
+
+    def test_audit_detects_a_deleted_log_entry(self):
+        self.app.call("advance_days", {"days": 8})
+        db = self.app.eng.store.db
+        eid = db.execute("SELECT id FROM events ORDER BY id LIMIT 1 OFFSET 3").fetchone()[0]
+        db.execute("DELETE FROM events WHERE id=?", (eid,))
+        a = self.app.call("audit", {})
+        self.assertFalse(a["clean"])
+        self.assertIsNotNone(a["log_broken_at"])
+
+    def test_log_chain_is_intact_after_kills(self):
+        with tempfile.TemporaryDirectory() as d:
+            run_mode("full", d, crashes=["after_send:=rfq-steel:po:B"], quiet=True)
+            a = open_engine(os.path.join(d, "full"), "full", auto_approve=True).audit()
+        self.assertIsNone(a["log_broken_at"])

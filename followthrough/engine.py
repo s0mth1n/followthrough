@@ -98,7 +98,8 @@ class Engine:
         orphaned, unconfirmed = sorted(target_set - ledger_set), sorted(ledger_set - target_set)
         in_flight = sorted(k for (k,) in self.store.db.execute("SELECT key FROM outbox WHERE status != 'done'")) \
             if self.mode == "full" else []
-        return dict(clean=not (orphaned or unconfirmed or dups), ledger_actions=len(ledger_set),
+        broken = self.store.verify_chain()
+        return dict(clean=not (orphaned or unconfirmed or dups) and broken is None, log_broken_at=broken, ledger_actions=len(ledger_set),
                     target_effects=len(target_set), orphaned=orphaned, unconfirmed=unconfirmed,
                     duplicated=dups, in_flight=in_flight)
 
