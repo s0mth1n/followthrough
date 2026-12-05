@@ -143,6 +143,16 @@ class Safety(unittest.TestCase):
         self.assertFalse([k for k in self.keys() if ":po:" in k])
         self.assertNotIn("Rs 1 ", st["answer"])
 
+    def test_latest_quote_from_a_vendor_is_the_one_put_to_the_approver(self):
+        self.app.call("advance_days", {"days": 1})
+        self.app.eng.world.inject("rev", "j1", self.app.day, "B",
+                                  "Revised: rate Rs 50,000 per tonne, freight Rs 12,000 total, delivery in 6 days.")
+        self.app.call("advance_days", {"days": 5})
+        st = self.app.call("get_status", {"job_id": "j1"})
+        self.assertEqual(st["state"], "awaiting_approval")
+        self.assertIn("1,012,000", st["answer"])
+        self.assertFalse([k for k in self.keys() if ":po:" in k])
+
     # --- review round: each of these failed before the fix ---
     def approve_flow(self):
         self.app.call("advance_days", {"days": 6})
